@@ -33,6 +33,19 @@ function initPyodide () {
                       self.location.hostname.startsWith('10.') ||
                       self.location.hostname.endsWith('.local')
 
+      const extractPkg = (buf, vfsPath) => {
+        pyodide.FS.writeFile(vfsPath, new Uint8Array(buf))
+        pyodide.globals.set('_pkg_archive_path', vfsPath)
+        pyodide.runPython(`
+import sys, zipfile
+target_dir = next((p for p in sys.path if "site-packages" in p), "/lib/python3.12/site-packages")
+with zipfile.ZipFile(_pkg_archive_path) as zf:
+    zf.extractall(target_dir)
+if target_dir not in sys.path:
+    sys.path.insert(0, target_dir)
+`)
+      }
+
       if (isLocal) {
         postMessage({
           type: 'status',
@@ -43,21 +56,7 @@ function initPyodide () {
         if (!resp.ok) {
           throw new Error(`Failed to load local svr-roughness from directory next to it: HTTP ${resp.status} ${resp.statusText}`)
         }
-        const buf = await resp.arrayBuffer()
-        const vfsPath = '/home/pyodide/svr_roughness_local.zip'
-        pyodide.FS.writeFile(vfsPath, new Uint8Array(buf))
-        pyodide.globals.set('_local_pkg_path', vfsPath)
-        pyodide.runPython(`
-import sys
-import zipfile
-target_dir = next((p for p in sys.path if "site-packages" in p), None)
-if not target_dir:
-    target_dir = "/lib/python3.12/site-packages"
-with zipfile.ZipFile(_local_pkg_path) as zf:
-    zf.extractall(target_dir)
-if target_dir not in sys.path:
-    sys.path.insert(0, target_dir)
-`)
+        extractPkg(await resp.arrayBuffer(), '/home/pyodide/svr_roughness_local.zip')
         console.log('[Worker] Loaded live svr-roughness from directory next to it')
       } else {
         postMessage({
@@ -69,21 +68,7 @@ if target_dir not in sys.path:
         if (!resp.ok) {
           throw new Error(`Failed to load bundled wheel (${whlUrl}): HTTP ${resp.status} ${resp.statusText}`)
         }
-        const buf = await resp.arrayBuffer()
-        const vfsPath = '/home/pyodide/engine.whl'
-        pyodide.FS.writeFile(vfsPath, new Uint8Array(buf))
-        pyodide.globals.set('_local_whl_path', vfsPath)
-        pyodide.runPython(`
-import sys
-import zipfile
-target_dir = next((p for p in sys.path if "site-packages" in p), None)
-if not target_dir:
-    target_dir = "/lib/python3.12/site-packages"
-with zipfile.ZipFile(_local_whl_path) as zf:
-    zf.extractall(target_dir)
-if target_dir not in sys.path:
-    sys.path.insert(0, target_dir)
-`)
+        extractPkg(await resp.arrayBuffer(), '/home/pyodide/engine.whl')
         console.log('[Worker] Loaded bundled wheel from site build: svr_roughness-latest-py3-none-any.whl')
       }
 
@@ -323,7 +308,16 @@ def _run_analysis_payload_impl(file_path_str, file_name, grid_mm, short_cutoff_m
         }
     else:
         report(15, f"3D scan detected ({len(pts):,} pts): Segmenting faces...")
-        decomp_cfg = DecompositionConfig()
+        decomp_cfg = DecompositionConfig(
+            pitch_mm=grid_mm,
+            short_cutoff_mm=short_cutoff_mm,
+            default_long_cutoff_mm=long_cutoff_mm,
+            subsample_target=150000,
+            min_patch_area_mm2=25.0,
+            min_face_area_mm2=25.0,
+            max_faces=24,
+            compute_point_metrics=True,
+        )
         def on_decomp_progress(stage_name, fraction):
             pct = int(15 + fraction * 65)
             report(pct, f"3D scan: {stage_name}...")
@@ -331,33 +325,79 @@ def _run_analysis_payload_impl(file_path_str, file_name, grid_mm, short_cutoff_m
         obj_res = decompose_3d_object(pts, config=conf, decomp_config=decomp_cfg, progress=on_decomp_progress)
         t_analyze = time.perf_counter()
 
+        # Handle gated / non-compliant scans gracefully without throwing IndexError
+        if len(obj_res.patches) == 0 or getattr(obj_res, "quality_status", "").startswith("GATED"):
+            report_str = obj_res.format_report()
+            _last_binary_payload = {
+                "is_3d": True,
+                "unassigned_points": None,
+                "patches": [],
+            }
+            out = {
+                "effective_name": eff_name,
+                "is_3d": True,
+                "is_gated": True,
+                "quality_status": getattr(obj_res, "quality_status", "GATED"),
+                "gating_reasons": list(getattr(obj_res, "gating_reasons", [])),
+                "patch_count": 0,
+                "patches": [],
+                "mean_svr_um": 0.0,
+                "worst_svr_um": 0.0,
+                "best_svr_um": 0.0,
+                "coverage_pct": 0.0,
+                "part_coverage_pct": 0.0,
+                "total_points": obj_res.total_points,
+                "assigned_points": 0,
+                "unassigned_points": obj_res.total_points,
+                "unassigned_points_3d": [],
+                "sa_um": 0.0,
+                "sq_um": 0.0,
+                "svr_um": 0.0,
+                "processed_points": 0,
+                "report_text": report_str,
+                "timings": {
+                    "decomp_ms": (t_decomp - t0) * 1000.0,
+                    "load_ms": (t_load - t_decomp) * 1000.0,
+                    "analyze_ms": (t_analyze - t_load) * 1000.0,
+                    "total_ms": (time.perf_counter() - t0) * 1000.0,
+                }
+            }
+            return json.dumps(out)
+
         num_patches = len(obj_res.patches)
+        total_assigned_pts = sum(len(p.points) for p in obj_res.patches)
+        global_pt_stride = max(1, total_assigned_pts // 600000)
         patches_data = []
         patch_binaries = []
         for i, p in enumerate(obj_res.patches):
             pct = int(80 + 16 * (i / max(1, num_patches)))
             report(pct, f"Rasterizing topography for {p.name} ({i+1}/{num_patches})...")
             r = p.roughness
-            hmap = r.heatmap_grid_um if (hasattr(r, "heatmap_grid_um") and r.heatmap_grid_um is not None) else (compute_heatmap_grid(r.grid, grid_mm, radius_mm=5.0) if r.grid is not None else None)
+            p_pitch = float(getattr(r, "grid_pitch_mm", grid_mm))
+            hmap = r.heatmap_grid_um if (hasattr(r, "heatmap_grid_um") and r.heatmap_grid_um is not None) else (compute_heatmap_grid(r.grid, p_pitch, radius_mm=5.0) if r.grid is not None else None)
             coverage_pct = float(np.count_nonzero(~np.isnan(r.grid)) / r.grid.size * 100.0) if (r.grid is not None and r.grid.size > 0) else 0.0
             comparators = r.comparator_equivalents()
 
-            # Sampled points and per-point local Svr values
-            stride_pts = max(1, len(p.points) // 300000)
+            # Sampled points for WebGL 3D view (~600k total across part) and tiny thumbnail array for JSON
+            stride_pts = max(global_pt_stride, len(p.points) // 250000)
             sampled_pts = p.points[::stride_pts]
             raw_f32 = np.ascontiguousarray(sampled_pts, dtype=np.float32)
-            stride_light = max(1, len(p.points) // 3000)
+            stride_light = max(1, len(p.points) // 500)
             sample_pts = np.round(p.points[::stride_light], 2).tolist()
 
-            # Compute local Svr for each sampled 3D point via continuous bilinear interpolation
+            # Compute local Svr for each sampled 3D point
             pt_svr_bytes = None
-            if hmap is not None and r.plane is not None and len(sampled_pts) > 0:
+            if hasattr(p, "point_svr") and p.point_svr is not None and len(p.point_svr) > 0:
+                pt_svr = p.point_svr[::stride_pts]
+                pt_svr = np.nan_to_num(pt_svr, nan=float(r.svr_um if hasattr(r, "svr_um") else 0.0))
+                pt_svr_bytes = np.ascontiguousarray(pt_svr, dtype=np.float32).tobytes()
+            elif hmap is not None and r.plane is not None and len(sampled_pts) > 0:
                 diff = sampled_pts - r.plane.centroid
                 u = np.dot(diff, r.plane.x_axis)
                 v = np.dot(diff, r.plane.y_axis)
                 orig_x = float(r.grid_origin_mm[0]) if r.grid_origin_mm is not None else 0.0
                 orig_y = float(r.grid_origin_mm[1]) if r.grid_origin_mm is not None else 0.0
-                pt_svr = interpolate_heatmap_at_points(hmap, orig_x, orig_y, grid_mm, u, v)
+                pt_svr = interpolate_heatmap_at_points(hmap, orig_x, orig_y, p_pitch, u, v)
                 pt_svr = np.nan_to_num(pt_svr, nan=float(r.svr_um if hasattr(r, "svr_um") else 0.0))
                 pt_svr_bytes = np.ascontiguousarray(pt_svr, dtype=np.float32).tobytes()
 
@@ -369,12 +409,13 @@ def _run_analysis_payload_impl(file_path_str, file_name, grid_mm, short_cutoff_m
             inv_local_pts = []
             inv_pts_bytes = None
             if len(inv_pts) > 0:
-                stride_inv = max(1, len(inv_pts) // 300000)
+                stride_inv = max(1, len(inv_pts) // 100000)
                 raw_inv_f32 = np.ascontiguousarray(inv_pts[::stride_inv], dtype=np.float32)
                 inv_pts_bytes = raw_inv_f32.tobytes()
-                inv_sample_pts = np.round(inv_pts, 2).tolist()
+                inv_sample_pts = np.round(inv_pts[::max(1, len(inv_pts) // 500)], 2).tolist()
                 if r.plane is not None:
-                    diff_inv = inv_pts - r.plane.centroid
+                    inv_local_src = inv_pts[::max(1, len(inv_pts) // 5000)]
+                    diff_inv = inv_local_src - r.plane.centroid
                     u_inv = np.dot(diff_inv, r.plane.x_axis)
                     v_inv = np.dot(diff_inv, r.plane.y_axis)
                     z_inv = np.dot(diff_inv, r.plane.normal)
@@ -391,8 +432,8 @@ def _run_analysis_payload_impl(file_path_str, file_name, grid_mm, short_cutoff_m
                 diff = sampled_pts - r.plane.centroid
                 u = np.dot(diff, r.plane.x_axis)
                 v = np.dot(diff, r.plane.y_axis)
-                ix = np.clip(np.round((u - orig_x) / grid_mm).astype(int), 0, w_m - 1)
-                iy = np.clip(np.round((v - orig_y) / grid_mm).astype(int), 0, h_m - 1)
+                ix = np.clip(np.round((u - orig_x) / p_pitch).astype(int), 0, w_m - 1)
+                iy = np.clip(np.round((v - orig_y) / p_pitch).astype(int), 0, h_m - 1)
                 pt_abn = mask[iy, ix].astype(np.uint8)
                 pt_abn_bytes = np.ascontiguousarray(pt_abn).tobytes()
 
@@ -408,6 +449,11 @@ def _run_analysis_payload_impl(file_path_str, file_name, grid_mm, short_cutoff_m
             patches_data.append({
                 "patch_id": p.patch_id,
                 "name": p.name,
+                "patch_type": getattr(p, "patch_type", "planar"),
+                "mean_radius_mm": round(float(p.mean_radius_mm), 1) if (hasattr(p, "mean_radius_mm") and np.isfinite(p.mean_radius_mm)) else None,
+                "inradius_mm": round(float(p.inradius_mm), 2) if hasattr(p, "inradius_mm") else None,
+                "coverage_pct": round(float(p.coverage_pct), 1) if hasattr(p, "coverage_pct") else round(coverage_pct, 1),
+                "quality_status": getattr(p, "quality_status", "PASS_COMPLIANT"),
                 "grid_abnormal_mask": mask.tolist() if mask is not None else None,
                 "normal": [round(float(x), 4) for x in p.normal],
                 "centroid": [round(float(x), 2) for x in p.centroid],
@@ -423,7 +469,7 @@ def _run_analysis_payload_impl(file_path_str, file_name, grid_mm, short_cutoff_m
                 "grid_coverage_pct": round(coverage_pct, 1),
                 "grid_svr": None,
                 "grid_z": None,
-                "grid_z_pitch_mm": float(grid_mm),
+                "grid_z_pitch_mm": p_pitch,
                 "sample_points_count": len(raw_f32),
                 "sample_points_3d": sample_pts,
                 "invalid_points_3d": inv_sample_pts,
@@ -432,7 +478,7 @@ def _run_analysis_payload_impl(file_path_str, file_name, grid_mm, short_cutoff_m
                 "grid_height": int(r.grid.shape[0]) if r.grid is not None else 0,
                 "origin_x": float(r.grid_origin_mm[0]) if r.grid_origin_mm is not None else 0.0,
                 "origin_y": float(r.grid_origin_mm[1]) if r.grid_origin_mm is not None else 0.0,
-                "pitch_mm": float(grid_mm),
+                "pitch_mm": p_pitch,
                 "var_bins": [round(float(x), 4) for x in r.variogram_bins_um] if r.variogram_bins_um is not None else [],
                 "variogram_bins": [round(float(x), 4) for x in r.variogram_bins_um] if r.variogram_bins_um is not None else [],
                 "variogram_counts": [int(x) for x in r.variogram_counts] if r.variogram_counts is not None else [],
@@ -461,10 +507,10 @@ def _run_analysis_payload_impl(file_path_str, file_name, grid_mm, short_cutoff_m
         unassigned_pts = obj_res.unassigned_points_arr if (hasattr(obj_res, "unassigned_points_arr") and obj_res.unassigned_points_arr is not None) else None
         unassigned_pts_bytes = None
         if unassigned_pts is not None and len(unassigned_pts) > 0:
-            stride_u = max(1, len(unassigned_pts) // 300000)
+            stride_u = max(1, len(unassigned_pts) // 200000)
             raw_u_f32 = np.ascontiguousarray(unassigned_pts[::stride_u], dtype=np.float32)
             unassigned_pts_bytes = raw_u_f32.tobytes()
-            stride_light_u = max(1, len(unassigned_pts) // 3000)
+            stride_light_u = max(1, len(unassigned_pts) // 1000)
             unassigned_sample_pts = np.round(unassigned_pts[::stride_light_u], 2).tolist()
         else:
             unassigned_sample_pts = []
@@ -478,11 +524,16 @@ def _run_analysis_payload_impl(file_path_str, file_name, grid_mm, short_cutoff_m
         out = {
             "effective_name": eff_name,
             "is_3d": True,
+            "is_gated": False,
+            "quality_status": getattr(obj_res, "quality_status", "PASS_COMPLIANT"),
+            "gating_reasons": list(getattr(obj_res, "gating_reasons", [])),
+            "area_weighted_svr_um": getattr(obj_res, "area_weighted_svr_um", obj_res.mean_svr_um),
+            "part_coverage_pct": getattr(obj_res, "part_coverage_pct", obj_res.coverage_pct),
             "patch_count": obj_res.patch_count,
             "mean_svr_um": obj_res.mean_svr_um,
             "worst_svr_um": obj_res.worst_svr_um,
             "best_svr_um": obj_res.best_svr_um,
-            "coverage_pct": obj_res.coverage_pct,
+            "coverage_pct": getattr(obj_res, "part_coverage_pct", obj_res.coverage_pct),
             "total_points": obj_res.total_points,
             "assigned_points": obj_res.assigned_points,
             "unassigned_points": obj_res.unassigned_points,
@@ -563,40 +614,43 @@ def run_analysis_payload(file_path_str, file_name, grid_mm, short_cutoff_mm, lon
   return pyodideInitPromise
 }
 
-function toTransferableFloat32 (u8, transferList) {
-  if (!u8 || !(u8 instanceof Uint8Array) || u8.byteLength === 0) {
+function toTransferableTypedArray (raw, transferList, TypedArrayCtor, byteAlign = 1) {
+  if (!raw) return null
+  let u8 = raw
+  if (typeof raw.toJs === 'function') {
+    try { u8 = raw.toJs() } catch (e) { u8 = raw }
+  }
+  let bytesView = null
+  if (u8 instanceof Uint8Array) {
+    bytesView = u8
+  } else if (u8 && u8.buffer && typeof u8.byteLength === 'number') {
+    bytesView = new Uint8Array(u8.buffer, u8.byteOffset || 0, u8.byteLength)
+  } else if (u8 instanceof ArrayBuffer) {
+    bytesView = new Uint8Array(u8)
+  } else if (typeof raw.getBuffer === 'function') {
+    try {
+      const buf = raw.getBuffer()
+      bytesView = new Uint8Array(buf.data.buffer, buf.data.byteOffset, buf.data.byteLength)
+      buf.release()
+    } catch (e) {}
+  }
+
+  if (!bytesView || bytesView.byteLength === 0 || (byteAlign > 1 && bytesView.byteLength % byteAlign !== 0)) {
     return null
   }
-  if (u8.byteLength % 4 !== 0) {
-    console.warn('Buffer byteLength is not a multiple of 4:', u8.byteLength)
-    return null
-  }
-  let ab
-  if (u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength) {
-    ab = u8.buffer
-  } else {
-    ab = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength)
-  }
+  const ab = bytesView.buffer.slice(bytesView.byteOffset, bytesView.byteOffset + bytesView.byteLength)
   if (transferList && ab && !transferList.includes(ab)) {
     transferList.push(ab)
   }
-  return new Float32Array(ab)
+  return new TypedArrayCtor(ab)
 }
 
-function toTransferableUint8 (u8, transferList) {
-  if (!u8 || !(u8 instanceof Uint8Array) || u8.byteLength === 0) {
-    return null
-  }
-  let ab
-  if (u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength) {
-    ab = u8.buffer
-  } else {
-    ab = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength)
-  }
-  if (transferList && ab && !transferList.includes(ab)) {
-    transferList.push(ab)
-  }
-  return new Uint8Array(ab)
+function toTransferableFloat32 (raw, transferList) {
+  return toTransferableTypedArray(raw, transferList, Float32Array, 4)
+}
+
+function toTransferableUint8 (raw, transferList) {
+  return toTransferableTypedArray(raw, transferList, Uint8Array, 1)
 }
 
 let currentWorkerJobId = 0
@@ -667,11 +721,8 @@ run_analysis_payload(_file_path, _file_name, _grid_mm, _short_cutoff_mm, _long_c
           binPayload = pyBinProxy.toJs({ dict_converter: Object.fromEntries })
         } catch (err) {
           console.warn('Failed to convert _last_binary_payload to JS:', err)
-        } finally {
-          pyBinProxy.destroy()
         }
       }
-      pyodide.runPython('_last_binary_payload = None')
 
       if (binPayload) {
         const is3D = binPayload.is_3d || result.is_3d
@@ -725,6 +776,11 @@ run_analysis_payload(_file_path, _file_name, _grid_mm, _short_cutoff_mm, _long_c
           }
         }
       }
+
+      if (pyBinProxy && typeof pyBinProxy.destroy === 'function') {
+        try { pyBinProxy.destroy() } catch (e) {}
+      }
+      pyodide.runPython('_last_binary_payload = None')
 
       postMessage({ type: 'result', data: result, analysisId: analysisId }, transferList)
     } catch (err) {

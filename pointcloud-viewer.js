@@ -30,6 +30,7 @@ class PointCloudViewer {
     this.activePatchIndex = 0
     this.showUnassigned = true
     this.showHeatmap = true
+    this.autofitLegend = false
     this.abnormalityMode = 0.0
 
     // Camera & Orbit state (supports smooth inertia damping)
@@ -140,7 +141,7 @@ class PointCloudViewer {
 
         vec3 baseColor;
         if (uShowHeatmap > 0.5) {
-          if (aSvr > 0.0) {
+          if (aPatchIndex >= -0.5 && aSvr >= 0.0) {
             float span = max(uSvrMax - uSvrMin, 0.001);
             float normSvr = clamp((aSvr - uSvrMin) / span, 0.0, 1.0);
             if (uColormapType > 2.5) {
@@ -153,8 +154,8 @@ class PointCloudViewer {
               baseColor = viridisColormap(normSvr);
             }
           } else {
-            // Neutral grey for edge/unassigned/invalid points
-            baseColor = vec3(0.55, 0.58, 0.65);
+            // Neutral metallic base scan color for unassigned/unsegmented part geometry
+            baseColor = vec3(0.68, 0.72, 0.78);
           }
         } else {
           baseColor = aColor;
@@ -173,9 +174,18 @@ class PointCloudViewer {
           }
         }
 
-        // When a specific face is selected, subtly de-emphasize other faces
-        if (!isOverview && !isSelf && !isInvalidOfActive) {
-          vColor = mix(baseColor, vec3(0.35, 0.38, 0.44), 0.65);
+        // Selected face highlighting vs context part geometry
+        if (!isOverview) {
+          if (isSelf) {
+            vColor = baseColor;
+            pointScale = 1.35;
+          } else if (isGlobalUnassigned) {
+            vColor = vec3(0.55, 0.59, 0.65);
+            pointScale = 0.95;
+          } else {
+            vColor = mix(baseColor, vec3(0.35, 0.38, 0.44), 0.60);
+            pointScale = 0.85;
+          }
         } else {
           vColor = baseColor;
         }
@@ -422,13 +432,12 @@ class PointCloudViewer {
       if (uF32 && uF32.length > 0) {
         const uCount = uF32.length / 3
         const uColors = new Float32Array(uCount * 3)
-        const uPatches = new Float32Array(uCount)
+        const uPatches = new Float32Array(uCount).fill(-2.0)
         const uSvrs = new Float32Array(uCount).fill(-1.0)
         for (let i = 0; i < uCount; i++) {
           uColors[i * 3] = 0.65
           uColors[i * 3 + 1] = 0.68
           uColors[i * 3 + 2] = 0.74
-          uPatches[i] = -2.0
         }
         allPos.push(uF32)
         allCol.push(uColors)
@@ -813,17 +822,23 @@ class PointCloudViewer {
     this.requestRender()
   }
 
+  setAutofitLegend (autofit) {
+    this.autofitLegend = !!autofit
+    this.requestRender()
+  }
+
   getSvrRange () {
-    let svrMin = 0.0, svrMax = 100.0
+    if (!this.autofitLegend) {
+      return { min: 0.0, max: 500.0 }
+    }
     if (this.activePatchIndex >= 0 && this.facesMeta && this.facesMeta[this.activePatchIndex]) {
       const meta = this.facesMeta[this.activePatchIndex]
-      svrMin = meta.minSvr || 0.0
-      svrMax = meta.maxSvr || 100.0
-    } else {
-      svrMin = isFinite(this.globalMinSvr) ? this.globalMinSvr : 0.0
-      svrMax = isFinite(this.globalMaxSvr) ? this.globalMaxSvr : 100.0
+      return { min: meta.minSvr || 0.0, max: meta.maxSvr || 100.0 }
     }
-    return { min: svrMin, max: svrMax }
+    return {
+      min: isFinite(this.globalMinSvr) ? this.globalMinSvr : 0.0,
+      max: isFinite(this.globalMaxSvr) ? this.globalMaxSvr : 100.0
+    }
   }
 
   initEvents () {
@@ -1102,13 +1117,13 @@ class PointCloudViewer {
 
     gl.uniformMatrix4fv(this.uniforms.mvp, false, mvpMat)
     const dpr = Math.min(2.0, window.devicePixelRatio || 1)
-    let pointPx = 3.0 * dpr
+    let pointPx = 4.0 * dpr
     if (this.pointSize <= 0.3) {
-      pointPx = 2.0 * dpr
+      pointPx = 2.5 * dpr
     } else if (this.pointSize <= 0.6) {
-      pointPx = 3.5 * dpr
+      pointPx = 4.2 * dpr
     } else {
-      pointPx = 5.5 * dpr
+      pointPx = 6.5 * dpr
     }
     gl.uniform1f(this.uniforms.pointSize, pointPx)
     gl.uniform1f(this.uniforms.activePatchIndex, this.activePatchIndex)
@@ -1117,15 +1132,7 @@ class PointCloudViewer {
       gl.uniform1f(this.uniforms.showHeatmap, this.showHeatmap !== false ? 1.0 : 0.0)
     }
 
-    let svrMin = 0.0, svrMax = 100.0
-    if (this.activePatchIndex >= 0 && this.facesMeta && this.facesMeta[this.activePatchIndex]) {
-      const meta = this.facesMeta[this.activePatchIndex]
-      svrMin = meta.minSvr || 0.0
-      svrMax = meta.maxSvr || 100.0
-    } else {
-      svrMin = isFinite(this.globalMinSvr) ? this.globalMinSvr : 0.0
-      svrMax = isFinite(this.globalMaxSvr) ? this.globalMaxSvr : 100.0
-    }
+    const { min: svrMin, max: svrMax } = this.getSvrRange()
     if (this.uniforms.svrMin) gl.uniform1f(this.uniforms.svrMin, svrMin)
     if (this.uniforms.svrMax) gl.uniform1f(this.uniforms.svrMax, svrMax)
     if (this.uniforms.colormapType) {

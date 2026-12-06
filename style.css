@@ -1721,7 +1721,8 @@ input[type="number"] {
   flex-shrink: 0;
 }
 
-.row-inspect-btn:hover {
+.row-inspect-btn:hover,
+.row-inspect-btn.active {
   background-color: var(--accent-primary);
   border-color: var(--accent-primary);
   color: #ffffff;
@@ -1733,7 +1734,8 @@ input[type="number"] {
   color: var(--text-primary);
 }
 
-.active-row .row-inspect-btn:hover {
+.active-row .row-inspect-btn:hover,
+.active-row .row-inspect-btn.active {
   background-color: var(--accent-primary);
   border-color: var(--accent-primary);
   color: #ffffff;

@@ -54,6 +54,7 @@ const gridPitchInput = document.getElementById('grid-pitch')
 const shortCutoffInput = document.getElementById('short-cutoff')
 const longCutoffInput = document.getElementById('long-cutoff')
 const gaussianCheckbox = document.getElementById('gaussian-mesh')
+const autofitLegendCheckbox = document.getElementById('autofit-legend')
 const emptyState = document.getElementById('empty-state')
 const resultsContainer = document.getElementById('results-container')
 const reportPre = document.getElementById('report-pre')
@@ -65,14 +66,13 @@ const themeIconSun = document.getElementById('theme-icon-sun')
 // 3D Planar Faces Elements & State
 let activePatchIndex = 0
 let currentViewMode = '3d-object' // '3d-object' | '3d-surface'
-let targetedFaceIndex = -1
-let cameraMovedSinceTarget = false
 let previousViewMode = null
 let pointCloudMarkerSize = 0.5
 let currentZExaggeration = 1.0
 let pointCloudViewer = null
 let lastLoadedResult = null
 let lastRenderedFaceKey = null
+let lastViewportMode = null
 const surfaceCameraMap = new Map()
 const FACE_PALETTE = [
   '#c8102e', // Cardinal Red
@@ -358,6 +358,7 @@ function showErrorBanner (badgeText, labelText, message, suggestedPitch) {
       hideErrorBanner()
       if (gridPitchInput) {
         gridPitchInput.value = suggestedPitch.toString()
+        updateSettingsResetBtn()
       }
       const panel = document.getElementById('standards-panel')
       if (panel) panel.open = true
@@ -580,6 +581,54 @@ function getWorstPatch (res) {
 
 let currentAbnormalityMode = 'all' // 'all' (Everything, default) | 'filtered' | 'only'
 
+function getOverviewAbnormalityData (res) {
+  if (!res || !res.patches || res.patches.length === 0) return res
+  const allAbns = []
+  let totalAbnArea = 0
+  let totalArea = 0
+  let weightedSvr = 0
+  let weightedCleanSvr = 0
+
+  res.patches.forEach(p => {
+    const area = typeof p.area_mm2 === 'number' && p.area_mm2 > 0 ? p.area_mm2 : 1
+    const baseSvr = typeof p.svr_um === 'number' ? p.svr_um : 0
+    const cleanSvr = (typeof p.svr_clean_um === 'number' && Number.isFinite(p.svr_clean_um)) ? p.svr_clean_um : baseSvr
+    totalArea += area
+    weightedSvr += baseSvr * area
+    weightedCleanSvr += cleanSvr * area
+    if (Array.isArray(p.abnormalities) && p.abnormalities.length > 0) {
+      allAbns.push(...p.abnormalities)
+    }
+    if (typeof p.abnormal_area_mm2 === 'number') {
+      totalAbnArea += p.abnormal_area_mm2
+    }
+  })
+
+  return {
+    abnormalities: allAbns,
+    svr_um: totalArea > 0 ? (weightedSvr / totalArea) : (res.area_weighted_svr_um || res.mean_svr_um || 0),
+    svr_clean_um: totalArea > 0 ? (weightedCleanSvr / totalArea) : (res.area_weighted_svr_um || res.mean_svr_um || 0),
+    abnormal_area_pct: totalArea > 0 ? (totalAbnArea / totalArea) * 100.0 : 0
+  }
+}
+
+function renderComparatorsTable (comps) {
+  const compTbody = document.getElementById('comparator-tbody')
+  if (!compTbody) return
+  compTbody.innerHTML = ''
+  const c = comps || {}
+  const rows = [
+    { std: 'SCRATA (A802)', rating: c['SCRATA (A802)'] || c['SCRATA (ASTM A802)'] || c['SCRATA'] || 'N/A' },
+    { std: 'GAR C-9', rating: c['GAR C-9'] || 'N/A' },
+    { std: 'ACI SIS', rating: c['ACI SIS'] || c['ACI SIS-1'] || 'N/A' }
+  ]
+  rows.forEach(r => {
+    const tr = document.createElement('tr')
+    tr.innerHTML = `<td>${r.std}</td><td>${r.rating}</td>`
+    compTbody.appendChild(tr)
+  })
+}
+
 function updateAbnormalityCard (data, unit) {
   const card = document.getElementById('abnormality-card')
   if (!card) return
@@ -689,7 +738,7 @@ function setAbnormalityMode (mode) {
   // 4. Update row highlights in Abnormality Card
   const activeData = (currentResult && currentResult.is_3d && activePatchIndex >= 0 && currentResult.patches && currentResult.patches[activePatchIndex])
     ? currentResult.patches[activePatchIndex]
-    : (getWorstPatch(currentResult) || currentResult)
+    : getOverviewAbnormalityData(currentResult)
   const unit = unitSelect ? unitSelect.value : 'µm'
   updateAbnormalityCard(activeData, unit)
 
@@ -727,7 +776,7 @@ function renderResults (res) {
   if (hudEl) hudEl.style.display = 'flex'
   const dockEl = document.getElementById('bottom-dock')
   const hasReport = !!(res && res.report_text && res.report_text.trim())
-  const hasFaces = !!(res && res.is_3d && res.patches && res.patches.length > 1)
+  const hasFaces = !!(res && res.is_3d && res.patches && res.patches.length > 0)
   if (dockEl) dockEl.style.display = (hasReport || hasFaces) ? 'flex' : 'none'
   const exportBtnEl = document.getElementById('export-btn')
   if (exportBtnEl) exportBtnEl.disabled = false
@@ -750,11 +799,54 @@ function renderResults (res) {
   // Report text
   if (reportPre) reportPre.textContent = res.report_text || ''
 
-  if (res.is_3d && res.patches && res.patches.length > 1) {
+  if (res.is_gated) {
+    renderGatedScan(res)
+    return
+  }
+
+  hideErrorBanner()
+
+  if (res.is_3d && res.patches && res.patches.length > 0) {
     render3DFaces(res)
   } else {
     renderSingleSurface(res)
   }
+}
+
+function renderGatedScan (res) {
+  const reason = (res.gating_reasons && res.gating_reasons.length > 0)
+    ? res.gating_reasons.join('; ')
+    : 'Scan quality did not meet ASTM WK92969 metrological criteria.'
+  showErrorBanner('GATED', res.quality_status || 'Quality Gate:', reason)
+
+  const dockEl = document.getElementById('bottom-dock')
+  if (dockEl) {
+    dockEl.style.display = 'flex'
+    dockEl.classList.add('expanded')
+  }
+  if (tabBtnFaces) tabBtnFaces.style.display = 'none'
+  if (tabBtnRep) {
+    tabBtnRep.style.display = 'inline-block'
+    tabBtnRep.click()
+  }
+
+  if (kpiCardTitle) kpiCardTitle.innerHTML = 'Scan Metrology Status'
+  if (kpiSvr) kpiSvr.textContent = 'GATED'
+  const verdictUnitTag = document.getElementById('verdict-unit-tag')
+  if (verdictUnitTag) verdictUnitTag.textContent = ''
+  if (secLabel1) secLabel1.innerHTML = 'Status'
+  if (secVal1) secVal1.textContent = res.quality_status || 'GATED'
+  if (secLabel2) secLabel2.innerHTML = 'Coverage'
+  if (secVal2) secVal2.textContent = '0.0%'
+  if (secLabel3) secLabel3.innerHTML = 'Assigned Points'
+  if (secVal3) secVal3.textContent = '0 pts'
+  if (secLabel4) secLabel4.innerHTML = 'Total Points'
+  if (secVal4) secVal4.textContent = `${(res.total_points || 0).toLocaleString()} pts`
+  if (secLabel5) secLabel5.innerHTML = 'Gating Reason'
+  if (secVal5) secVal5.textContent = reason
+
+  const overlay = document.getElementById('chart-loading-overlay')
+  if (overlay) overlay.style.display = 'none'
 }
 
 function render3DFaces (res) {
@@ -809,10 +901,12 @@ function render3DFaces (res) {
       pill.setAttribute('data-patch-idx', idx)
 
       const color = FACE_PALETTE[idx % FACE_PALETTE.length]
+      const typeLabel = curvedBadgeHtml(patch)
 
       pill.innerHTML = `
         <span class="part-pill-swatch" style="background:${color};"></span>
         <span>${patch.name}</span>
+        ${typeLabel}
       `
       pill.addEventListener('click', () => {
         selectFace(idx)
@@ -835,9 +929,10 @@ function render3DFaces (res) {
       const dims = patch.dims_mm ? `${patch.dims_mm[0]} × ${patch.dims_mm[1]} mm` : '-'
       const area = patch.area_mm2 ? `${patch.area_mm2.toLocaleString()} mm²` : '-'
       const color = FACE_PALETTE[idx % FACE_PALETTE.length]
+      const typeBadge = curvedBadgeHtml(patch)
 
       tr.innerHTML = `
-        <td><span class="part-pill-swatch" style="background:${color}; margin-right:6px; display:inline-block;"></span><strong>${patch.name}</strong></td>
+        <td><span class="part-pill-swatch" style="background:${color}; margin-right:6px; display:inline-block;"></span><strong>${patch.name}</strong>${typeBadge}</td>
         <td>${dims}</td>
         <td>${area}</td>
         <td><strong>${formatVal(patch.svr_um, unit)}</strong></td>
@@ -852,7 +947,7 @@ function render3DFaces (res) {
       if (inspectBtn) {
         inspectBtn.addEventListener('click', e => {
           e.stopPropagation()
-          selectFace(idx)
+          selectFace(idx, { forceTopography: true })
         })
       }
 
@@ -865,14 +960,13 @@ function render3DFaces (res) {
 
   // Start in Part Overview with 3D point cloud scan visible first
   currentViewMode = '3d-object'
-  targetedFaceIndex = -1
-  cameraMovedSinceTarget = false
   selectOverview({ resetCamera: true })
 
   // Warm up surface point grids in idle time so face switching is instant
+  const warmRobust = robustCheckbox ? robustCheckbox.checked : true
   const warmUp = () => {
     if (res.patches) {
-      res.patches.forEach(p => getOrExtractSurfaceData(p, unit, false))
+      res.patches.forEach(p => getOrExtractSurfaceData(p, unit, warmRobust))
     }
   }
   if (window.requestIdleCallback) {
@@ -882,47 +976,54 @@ function render3DFaces (res) {
   }
 }
 
+function curvedBadgeHtml (patch) {
+  if (patch.patch_type !== 'curved' && patch.patch_type !== 'curved_macro') return ''
+  const r = patch.mean_radius_mm ? ` R${Math.round(patch.mean_radius_mm)}` : ''
+  return `<span class="badge" style="font-size: 10px; margin-left: 4px; padding: 1px 4px; background: rgba(59, 130, 246, 0.15); color: #3b82f6;">Curved${r}</span>`
+}
+
 function updateTableRowHighlight (index) {
   if (!facesTbody) return
   const rows = facesTbody.querySelectorAll('tr')
   rows.forEach(r => {
-    r.classList.toggle('active-row', index >= 0 && r.getAttribute('data-patch-idx') === String(index))
+    const isRowActive = index >= 0 && r.getAttribute('data-patch-idx') === String(index)
+    r.classList.toggle('active-row', isRowActive)
+    const inspectBtn = r.querySelector('.face-inspect-btn')
+    if (inspectBtn) {
+      inspectBtn.classList.toggle('active', isRowActive && currentViewMode === '3d-surface')
+    }
   })
 }
 
 function handleTableRowClick (idx) {
   if (!currentResult) return
 
-  const isMultiFace = Boolean(currentResult.is_3d && currentResult.patches && currentResult.patches.length > 1)
-  if (!isMultiFace) {
-    activePatchIndex = 0
-    currentViewMode = '3d-surface'
-    updateActiveChart()
-    return
-  }
-
-  // Row -1: Whole Part / Overview row
   if (idx === -1) {
-    selectOverview({ keepCamera: true })
-    targetedFaceIndex = -1
-    cameraMovedSinceTarget = false
+    selectOverview({ resetCamera: true })
     return
   }
 
   if (!currentResult.patches || !currentResult.patches[idx]) return
 
-  // Clicking a row ALWAYS shows all with the shape oriented to that face!
-  orientFaceInOverview(idx)
+  // If inspecting this face in 3D topography, clicking the row first exits magnifying glass
+  if (idx === activePatchIndex && currentViewMode === '3d-surface') {
+    selectFace(idx, { forceObject: true })
+    return
+  }
+
+  // Clicking the currently selected face again returns to Part Overview
+  if (idx === activePatchIndex) {
+    selectOverview({ resetCamera: true })
+    return
+  }
+
+  selectFace(idx)
 }
 
 function selectOverview (options = {}) {
   if (!currentResult) return
   activePatchIndex = -1
   currentViewMode = '3d-object' // Whole part is ALWAYS 3D Model!
-  if (!options || !options.keepTarget) {
-    targetedFaceIndex = -1
-    cameraMovedSinceTarget = false
-  }
   const unit = unitSelect ? unitSelect.value : 'µm'
   const res = currentResult
 
@@ -951,29 +1052,13 @@ function selectOverview (options = {}) {
   if (secVal2) secVal2.textContent = worstPatch ? formatVal(worstPatch.sq_um, unit) : '-'
   if (secLabel3) secLabel3.innerHTML = 'Worst Face S<sub>vr</sub>'
   if (secVal3) secVal3.textContent = formatVal(res.worst_svr_um || (worstPatch ? worstPatch.svr_um : 0), unit)
-  if (secLabel4) secLabel4.innerHTML = 'Mean Face S<sub>vr</sub>'
-  if (secVal4) secVal4.textContent = formatVal(res.mean_svr_um || 0, unit)
-  if (secLabel5) secLabel5.innerHTML = 'Active Points'
-  if (secVal5) secVal5.textContent = `${(res.assigned_points || res.total_points || res.processed_points || 0).toLocaleString()} pts`
+  if (secLabel4) secLabel4.innerHTML = 'Area-Weighted S<sub>vr</sub>'
+  if (secVal4) secVal4.textContent = formatVal(res.area_weighted_svr_um || res.mean_svr_um || 0, unit)
+  if (secLabel5) secLabel5.innerHTML = 'Part Coverage'
+  if (secVal5) secVal5.textContent = typeof res.part_coverage_pct === 'number' ? `${res.part_coverage_pct.toFixed(1)}%` : `${(res.assigned_points || res.total_points || res.processed_points || 0).toLocaleString()} pts`
 
-  updateAbnormalityCard(worstPatch || res, unit)
-
-  // Update Compact Comparators Table in Right Results Panel
-  const compTbody = document.getElementById('comparator-tbody')
-  if (compTbody) {
-    compTbody.innerHTML = ''
-    const comps = worstPatch?.comparators || res.comparators || {}
-    const rows = [
-      { std: 'SCRATA (A802)', rating: comps['SCRATA (A802)'] || comps['SCRATA (ASTM A802)'] || comps['SCRATA'] || 'N/A' },
-      { std: 'GAR C-9', rating: comps['GAR C-9'] || 'N/A' },
-      { std: 'ACI SIS-1', rating: comps['ACI SIS'] || comps['ACI SIS-1'] || 'N/A' }
-    ]
-    rows.forEach(r => {
-      const tr = document.createElement('tr')
-      tr.innerHTML = `<td>${r.std}</td><td>${r.rating}</td>`
-      compTbody.appendChild(tr)
-    })
-  }
+  updateAbnormalityCard(getOverviewAbnormalityData(res), unit)
+  renderComparatorsTable(worstPatch?.comparators || res.comparators)
 
   if (pointCloudViewer) {
     pointCloudViewer.setActivePatch(-1)
@@ -987,30 +1072,11 @@ function selectOverview (options = {}) {
   renderVariogram(res)
 }
 
-function orientFaceInOverview (index) {
-  if (!currentResult || !currentResult.patches || !currentResult.patches[index]) return
-  activePatchIndex = -1
-  currentViewMode = '3d-object'
-  targetedFaceIndex = index
-  cameraMovedSinceTarget = false
-
-  // Update table rows active class to highlight the focused face
-  updateTableRowHighlight(index)
-
-  // Smoothly turn 3D cube camera to face on the All view
-  if (pointCloudViewer) {
-    pointCloudViewer.alignToFace(index)
-    pointCloudViewer.setActivePatch(-1)
-  }
-
-  updateActiveChart()
-}
-
-function selectFace (index) {
+function selectFace (index, options = {}) {
   if (!currentResult) return
   if (!currentResult.is_3d) {
     activePatchIndex = 0
-    currentViewMode = '3d-surface'
+    currentViewMode = options.forceTopography ? '3d-surface' : (options.viewMode || currentViewMode || '3d-surface')
     updateTableRowHighlight(0)
     updateActiveChart()
     renderVariogram(currentResult)
@@ -1018,9 +1084,13 @@ function selectFace (index) {
   }
   if (!currentResult.patches || !currentResult.patches[index]) return
   activePatchIndex = index
-  currentViewMode = '3d-surface' // Face inspection is ALWAYS Topography!
-  targetedFaceIndex = index
-  cameraMovedSinceTarget = false
+  if (options.forceTopography) {
+    currentViewMode = '3d-surface'
+  } else if (options.forceObject) {
+    currentViewMode = '3d-object'
+  } else if (!options.keepViewMode && currentViewMode !== '3d-surface') {
+    currentViewMode = '3d-object'
+  }
   const patch = currentResult.patches[index]
   const unit = unitSelect ? unitSelect.value : 'µm'
 
@@ -1054,27 +1124,14 @@ function selectFace (index) {
   if (secVal5) secVal5.textContent = `${(patch.point_count || patch.processed_points || 0).toLocaleString()} pts`
 
   updateAbnormalityCard(patch, unit)
+  renderComparatorsTable(patch.comparators)
 
-  // Update Compact Comparators Table for this Face
-  const compTbody = document.getElementById('comparator-tbody')
-  if (compTbody) {
-    compTbody.innerHTML = ''
-    const comps = patch.comparators || {}
-    const rows = [
-      { std: 'SCRATA (A802)', rating: comps['SCRATA (A802)'] || comps['SCRATA (ASTM A802)'] || comps['SCRATA'] || 'N/A' },
-      { std: 'GAR C-9', rating: comps['GAR C-9'] || 'N/A' },
-      { std: 'ACI SIS-1', rating: comps['ACI SIS'] || comps['ACI SIS-1'] || 'N/A' }
-    ]
-    rows.forEach(r => {
-      const tr = document.createElement('tr')
-      tr.innerHTML = `<td>${r.std}</td><td>${r.rating}</td>`
-      compTbody.appendChild(tr)
-    })
-  }
-
-  // Set active patch in viewer
+  // Set active patch in viewer and align camera to face
   if (pointCloudViewer) {
     pointCloudViewer.setActivePatch(index)
+    if (!options.keepCamera) {
+      pointCloudViewer.alignToFace(index)
+    }
   }
 
   // Render corner 3D shape thumbnail & Variogram
@@ -1151,23 +1208,7 @@ function renderSingleSurface (res) {
   if (secVal5) secVal5.textContent = `${(res.processed_points || 0).toLocaleString()} pts`
 
   updateAbnormalityCard(res, unit)
-
-  // Compact Comparator Table in Results Panel
-  const compTbody = document.getElementById('comparator-tbody')
-  if (compTbody) {
-    compTbody.innerHTML = ''
-    const comps = res.comparators || {}
-    const rows = [
-      { std: 'SCRATA (A802)', rating: comps['SCRATA (A802)'] || comps['SCRATA (ASTM A802)'] || comps['SCRATA'] || 'N/A' },
-      { std: 'GAR C-9', rating: comps['GAR C-9'] || 'N/A' },
-      { std: 'ACI SIS-1', rating: comps['ACI SIS'] || comps['ACI SIS-1'] || 'N/A' }
-    ]
-    rows.forEach(r => {
-      const tr = document.createElement('tr')
-      tr.innerHTML = `<td>${r.std}</td><td>${r.rating}</td>`
-      compTbody.appendChild(tr)
-    })
-  }
+  renderComparatorsTable(res.comparators)
 
   updateActiveChart()
   renderVariogram(res)
@@ -1178,11 +1219,17 @@ function renderSingleSurface (res) {
 function updateActiveChart () {
   if (!currentResult) return
 
-  if (activePatchIndex === -1) {
+  if (currentResult.is_3d && (!currentViewMode || currentViewMode === '2d')) {
     currentViewMode = '3d-object'
-  } else {
+  } else if (!currentResult.is_3d) {
     currentViewMode = '3d-surface'
   }
+
+  if (lastViewportMode !== currentViewMode) {
+    lastViewportMode = currentViewMode
+    setDiscretePointSize(currentViewMode === '3d-surface' ? 2 : 1)
+  }
+  updateTableRowHighlight(activePatchIndex)
 
   const target =
     currentResult.is_3d &&
@@ -1243,8 +1290,8 @@ function renderShapeMiniPreview () {
   const canvas = document.getElementById('mini-preview-canvas')
   if (!previewWidget || !canvas) return
 
-  // Only show when inspecting an individual face in multi-face parts
-  if (!currentResult || !currentResult.is_3d || !currentResult.patches || currentResult.patches.length <= 1 || activePatchIndex < 0 || currentViewMode === '3d-object') {
+  // Show whenever an individual face is selected in multi-face parts
+  if (!currentResult || !currentResult.is_3d || !currentResult.patches || currentResult.patches.length <= 1 || activePatchIndex < 0) {
     previewWidget.style.display = 'none'
     return
   }
@@ -1509,10 +1556,23 @@ function getOrExtractSurfaceData (target, unit, robust) {
   const svrMultiplier = 1.0 // Svr roughness is strictly in µm per ASTM metrology standard
   const zMultiplier = 0.001 // µm to mm for 3D coordinates
 
-  // Adaptive stride for safe, high-performance Plotly scatter3d (caps at ~50,000 points to prevent WebGL crashes)
-  const MAX_PLOT_PTS = 50000
-  const totalCells = numRows * numCols
-  const stride = Math.max(1, Math.ceil(Math.sqrt(totalCells / MAX_PLOT_PTS)))
+  // Adaptive stride targeting ~35,000 actual valid surface points for crisp 3D topography
+  const TARGET_VALID_PTS = 35000
+  let validCount = 0
+  for (let r = 0; r < numRows; r++) {
+    const sRow = svrGrid[r]
+    const zRow = zGrid[r]
+    for (let c = 0; c < numCols; c++) {
+      const zRaw = zRow ? zRow[c] : null
+      const sRaw = sRow ? sRow[c] : null
+      if (typeof zRaw === 'number' && !isNaN(zRaw) && typeof sRaw === 'number' && !isNaN(sRaw)) {
+        validCount++
+      }
+    }
+  }
+  const stride = validCount > TARGET_VALID_PTS
+    ? Math.max(1, Math.round(Math.sqrt(validCount / TARGET_VALID_PTS)))
+    : 1
 
   const abnMask = target.grid_abnormal_mask
   const validX = []
@@ -1647,7 +1707,10 @@ function render3DSurface (target) {
     return
   }
 
-  const { validX, validY, validZ, validZUm, validIntensity, validIsAbnormal, invalidX, invalidY, invalidZ, cmin, cmax, numRows, numCols, pitch } = extracted
+  const autofit = autofitLegendCheckbox ? autofitLegendCheckbox.checked : false
+  const { validX, validY, validZ, validZUm, validIntensity, validIsAbnormal, invalidX, invalidY, invalidZ, numRows, numCols, pitch } = extracted
+  const cmin = autofit ? extracted.cmin : 0.0
+  const cmax = autofit ? extracted.cmax : 500.0
 
   const isDark = getTheme() === 'dark'
   const chartBg = isDark ? '#121318' : '#fbfbfd'
@@ -2009,11 +2072,12 @@ function initPointCloudViewer () {
     pointCloudViewer = new window.PointCloudViewer(canvas, {
       onFaceClick: faceIdx => {
         if (currentResult && currentResult.patches && currentResult.patches[faceIdx]) {
-          selectFace(faceIdx)
+          if (activePatchIndex === faceIdx) {
+            selectOverview({ resetCamera: true })
+          } else {
+            selectFace(faceIdx)
+          }
         }
-      },
-      onCameraUserInteraction: () => {
-        cameraMovedSinceTarget = true
       }
     })
   }
@@ -2033,6 +2097,9 @@ function render3DObject (res) {
   pointCloudViewer.setShowUnassigned(showUnassignedCheckbox ? showUnassignedCheckbox.checked : true)
   if (pointCloudViewer.setShowHeatmap) {
     pointCloudViewer.setShowHeatmap(showHeatmapCheckbox ? showHeatmapCheckbox.checked : true)
+  }
+  if (pointCloudViewer.setAutofitLegend) {
+    pointCloudViewer.setAutofitLegend(autofitLegendCheckbox ? autofitLegendCheckbox.checked : false)
   }
   pointCloudViewer.setTheme(getTheme() === 'dark')
   if (pointCloudViewer.setPalette && paletteSelect) {
@@ -2070,10 +2137,11 @@ function updateAllViewColorbar () {
     stripEl.className = 'colorbar-strip ' + palette.toLowerCase()
   }
 
+  const autofit = autofitLegendCheckbox ? autofitLegendCheckbox.checked : false
   let minVal = 0.0
-  let maxVal = 100.0
+  let maxVal = 500.0
 
-  if (currentViewMode === '3d-surface') {
+  if (autofit && currentViewMode === '3d-surface') {
     // Face Topography View
     const target = (currentResult.is_3d && activePatchIndex >= 0 && currentResult.patches && currentResult.patches[activePatchIndex])
       ? currentResult.patches[activePatchIndex]
@@ -2087,7 +2155,7 @@ function updateAllViewColorbar () {
       minVal = targetSvr * 0.5
       maxVal = targetSvr * 1.5
     }
-  } else {
+  } else if (autofit) {
     // Whole 3D Object / Part View
     let svrMin = 0.0
     let svrMax = 100.0
@@ -2175,12 +2243,6 @@ if (showUnassignedCheckbox) {
     }
     renderShapeMiniPreview()
   })
-}
-
-function updatePointCloudMarkerSizes () {
-  if (pointCloudViewer && currentViewMode === '3d-object') {
-    pointCloudViewer.setPointSize(pointCloudMarkerSize)
-  }
 }
 
 
@@ -2597,16 +2659,7 @@ function handleMiniPreviewClick (e) {
     selectOverview()
     return
   }
-  const faceIdx = activePatchIndex >= 0 ? activePatchIndex : 0
-
-  selectOverview({ keepCamera: true, keepHighlight: true, keepTarget: true })
-  if (pointCloudViewer) {
-    pointCloudViewer.setActivePatch(-1)
-    pointCloudViewer.alignToFace(faceIdx)
-  }
-  targetedFaceIndex = faceIdx
-  cameraMovedSinceTarget = false
-  updateTableRowHighlight(faceIdx)
+  selectOverview({ resetCamera: true })
 }
 
 if (shapeMiniPreviewElem) {
@@ -2659,8 +2712,8 @@ function updateUnitDisplay () {
     if (secVal1) secVal1.textContent = worstPatch ? formatVal(worstPatch.sa_um, unit) : '-'
     if (secVal2) secVal2.textContent = worstPatch ? formatVal(worstPatch.sq_um, unit) : '-'
     if (secVal3) secVal3.textContent = formatVal(currentResult.worst_svr_um || (worstPatch ? worstPatch.svr_um : 0), unit)
-    if (secVal4) secVal4.textContent = formatVal(currentResult.mean_svr_um || 0, unit)
-    updateAbnormalityCard(worstPatch || currentResult, unit)
+    if (secVal4) secVal4.textContent = formatVal(currentResult.area_weighted_svr_um || currentResult.mean_svr_um || 0, unit)
+    updateAbnormalityCard(getOverviewAbnormalityData(currentResult), unit)
   } else {
     // Single Surface mode
     if (secVal1) secVal1.textContent = formatVal(currentResult.sa_um, unit)
@@ -3065,6 +3118,7 @@ if (settingsToggleBtn && settingsPopover) {
     const isOpen = settingsPopover.style.display !== 'none'
     closeAllPopovers()
     if (!isOpen) {
+      updateSettingsResetBtn()
       settingsPopover.style.display = 'block'
       settingsToggleBtn.classList.add('active')
     }
@@ -3077,6 +3131,108 @@ if (settingsCloseBtn && settingsPopover) {
     if (settingsToggleBtn) settingsToggleBtn.classList.remove('active')
   })
 }
+
+// Settings Reset to Default (only available when settings aren't default)
+const SETTINGS_DEFAULTS = {
+  unit: 'µm',
+  palette: 'Jet',
+  gridPitch: 0.20,
+  shortCutoff: 1.0,
+  longCutoff: 25.0,
+  gaussian: true,
+  autofitLegend: false
+}
+
+const settingsResetBtn = document.getElementById('settings-reset-btn')
+
+function areSettingsDefault () {
+  const unit = unitSelect ? unitSelect.value : 'µm'
+  const palette = paletteSelect ? paletteSelect.value : 'Jet'
+  const pitch = gridPitchInput ? parseFloat(gridPitchInput.value) : 0.20
+  const shortCut = shortCutoffInput ? parseFloat(shortCutoffInput.value) : 1.0
+  const longCut = longCutoffInput ? parseFloat(longCutoffInput.value) : 25.0
+  const gaussian = gaussianCheckbox ? gaussianCheckbox.checked : true
+  const autofit = autofitLegendCheckbox ? autofitLegendCheckbox.checked : false
+
+  return (
+    unit === SETTINGS_DEFAULTS.unit &&
+    palette === SETTINGS_DEFAULTS.palette &&
+    Math.abs(pitch - SETTINGS_DEFAULTS.gridPitch) < 1e-4 &&
+    Math.abs(shortCut - SETTINGS_DEFAULTS.shortCutoff) < 1e-4 &&
+    Math.abs(longCut - SETTINGS_DEFAULTS.longCutoff) < 1e-4 &&
+    gaussian === SETTINGS_DEFAULTS.gaussian &&
+    autofit === SETTINGS_DEFAULTS.autofitLegend
+  )
+}
+
+function updateSettingsResetBtn () {
+  if (!settingsResetBtn) return
+  const isDefault = areSettingsDefault()
+  settingsResetBtn.style.display = isDefault ? 'none' : 'inline-flex'
+}
+
+function resetSettingsToDefault () {
+  let metrologyChanged = false
+  if (unitSelect && unitSelect.value !== SETTINGS_DEFAULTS.unit) {
+    unitSelect.value = SETTINGS_DEFAULTS.unit
+    unitSelect.dispatchEvent(new Event('change'))
+  }
+  if (paletteSelect && paletteSelect.value !== SETTINGS_DEFAULTS.palette) {
+    paletteSelect.value = SETTINGS_DEFAULTS.palette
+    paletteSelect.dispatchEvent(new Event('change'))
+  }
+  if (gridPitchInput && Math.abs(parseFloat(gridPitchInput.value) - SETTINGS_DEFAULTS.gridPitch) >= 1e-4) {
+    gridPitchInput.value = '0.20'
+    metrologyChanged = true
+  }
+  if (shortCutoffInput && Math.abs(parseFloat(shortCutoffInput.value) - SETTINGS_DEFAULTS.shortCutoff) >= 1e-4) {
+    shortCutoffInput.value = '1.0'
+    metrologyChanged = true
+  }
+  if (longCutoffInput && Math.abs(parseFloat(longCutoffInput.value) - SETTINGS_DEFAULTS.longCutoff) >= 1e-4) {
+    longCutoffInput.value = '25.0'
+    metrologyChanged = true
+  }
+  if (gaussianCheckbox && gaussianCheckbox.checked !== SETTINGS_DEFAULTS.gaussian) {
+    gaussianCheckbox.checked = SETTINGS_DEFAULTS.gaussian
+    metrologyChanged = true
+  }
+  if (autofitLegendCheckbox && autofitLegendCheckbox.checked !== SETTINGS_DEFAULTS.autofitLegend) {
+    autofitLegendCheckbox.checked = SETTINGS_DEFAULTS.autofitLegend
+    autofitLegendCheckbox.dispatchEvent(new Event('change'))
+  }
+  updateSettingsResetBtn()
+  if (metrologyChanged && selectedFile) {
+    startAnalysis(selectedFile)
+  }
+}
+
+if (autofitLegendCheckbox) {
+  autofitLegendCheckbox.addEventListener('change', () => {
+    if (pointCloudViewer && pointCloudViewer.setAutofitLegend) {
+      pointCloudViewer.setAutofitLegend(autofitLegendCheckbox.checked)
+    }
+    if (currentResult && currentViewMode !== '3d-object') {
+      updateActiveChart()
+    }
+    updateAllViewColorbar()
+  })
+}
+
+if (settingsResetBtn) {
+  settingsResetBtn.addEventListener('click', e => {
+    e.stopPropagation()
+    resetSettingsToDefault()
+  })
+}
+
+;[unitSelect, paletteSelect, gridPitchInput, shortCutoffInput, longCutoffInput, gaussianCheckbox, autofitLegendCheckbox].forEach(el => {
+  if (!el) return
+  el.addEventListener('change', updateSettingsResetBtn)
+  el.addEventListener('input', updateSettingsResetBtn)
+})
+
+updateSettingsResetBtn()
 
 if (benchmarksBtn && benchmarksPopover) {
   benchmarksBtn.addEventListener('click', e => {
@@ -3177,13 +3333,13 @@ if (exportCsvAction) {
     if (currentResult.patches && currentResult.patches.length > 0) {
       currentResult.patches.forEach((patch, idx) => {
         const name = patch.name || `Face ${idx + 1}`
-        const w = patch.width_mm ? patch.width_mm.toFixed(2) : '-'
-        const h = patch.height_mm ? patch.height_mm.toFixed(2) : '-'
-        const area = (patch.area_mm2 || (patch.width_mm && patch.height_mm ? patch.width_mm * patch.height_mm : 0)).toFixed(1)
+        const w = patch.dims_mm ? patch.dims_mm[0].toFixed(1) : '-'
+        const h = patch.dims_mm ? patch.dims_mm[1].toFixed(1) : '-'
+        const area = (patch.area_mm2 || (patch.dims_mm ? patch.dims_mm[0] * patch.dims_mm[1] : 0)).toFixed(1)
         const svr = (unit === 'mm' ? (patch.svr_um / 1000).toFixed(4) : (unit === 'in' ? (patch.svr_um / 25400).toFixed(5) : patch.svr_um.toFixed(2)))
         const sa = (patch.sa_um ? (unit === 'mm' ? (patch.sa_um / 1000).toFixed(4) : (unit === 'in' ? (patch.sa_um / 25400).toFixed(5) : patch.sa_um.toFixed(2))) : '-')
         const sq = (patch.sq_um ? (unit === 'mm' ? (patch.sq_um / 1000).toFixed(4) : (unit === 'in' ? (patch.sq_um / 25400).toFixed(5) : patch.sq_um.toFixed(2))) : '-')
-        const scrata = patch.scrata_rating || '-'
+        const scrata = patch.comparators?.['SCRATA (A802)'] || patch.comparators?.['SCRATA'] || '-'
         rows.push([name, w, h, area, svr, sa, sq, scrata])
       })
     } else {

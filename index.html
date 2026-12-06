@@ -71,21 +71,21 @@
         <div class="export-menu">
           <button type="button" class="export-menu-item" id="export-report-action">
             <div class="export-item-info">
-              <span class="export-item-title">Metrology Report</span>
+              <span class="export-item-title">Metrology report</span>
               <span class="export-item-desc">Comprehensive text report with ANSI/ISO parameters</span>
             </div>
             <span class="badge badge-ext">.TXT</span>
           </button>
           <button type="button" class="export-menu-item" id="export-csv-action">
             <div class="export-item-info">
-              <span class="export-item-title">Surface Metrics Table</span>
+              <span class="export-item-title">Surface metrics table</span>
               <span class="export-item-desc">CSV breakdown of all detected faces and roughness metrics</span>
             </div>
             <span class="badge badge-ext">.CSV</span>
           </button>
           <button type="button" class="export-menu-item" id="export-png-action">
             <div class="export-item-info">
-              <span class="export-item-title">Scientific Heatmap / Snapshot</span>
+              <span class="export-item-title">Heatmap snapshot</span>
               <span class="export-item-desc">High-resolution 2D aerial heatmap figure or 3D capture</span>
             </div>
             <span class="badge badge-ext">.PNG</span>
@@ -102,8 +102,10 @@
         <div class="export-menu">
           <button type="button" class="export-menu-item benchmark-menu-item" data-sample="SCRATA_CUBE_Mix.pcd">
             <div class="export-item-info">
-              <span class="export-item-title">3D Cube</span>
+              <span class="export-item-title">3D Cube (SCRATA Mix)</span>
+              <span class="export-item-desc">5-face comparator block</span>
             </div>
+            <span class="badge badge-ext">Cube</span>
           </button>
           <button type="button" class="export-menu-item benchmark-menu-item" data-sample="SCRATA_A1.pcd">
             <div class="export-item-info">
@@ -140,7 +142,10 @@
       <div id="settings-popover" class="settings-popover" style="display: none;">
         <div class="popover-header">
           <span class="popover-title">Calibration &amp; Display</span>
-          <button type="button" class="popover-close" id="settings-close-btn" aria-label="Close settings">&times;</button>
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <button type="button" class="btn btn-sm btn-secondary" id="settings-reset-btn" style="display: none;" title="Reset calibration &amp; display settings to default">Reset to Default</button>
+            <button type="button" class="popover-close" id="settings-close-btn" aria-label="Close settings">&times;</button>
+          </div>
         </div>
         <div class="popover-body">
           <div class="settings-row">
@@ -193,6 +198,12 @@
             <label class="settings-checkbox-label">
               <input type="checkbox" id="gaussian-mesh" checked />
               <span>Gaussian Form Removal</span>
+            </label>
+          </div>
+          <div class="settings-row checkbox-row">
+            <label class="settings-checkbox-label">
+              <input type="checkbox" id="autofit-legend" />
+              <span>Autofit Legend</span>
             </label>
           </div>
         </div>
@@ -300,9 +311,9 @@
                 <input type="checkbox" id="robust-contrast" checked />
                 <span>2&ndash;98%</span>
               </label>
-              <label class="hud-toggle" title="Show edge and unassigned perimeter points">
+              <label class="hud-toggle" title="Show complete base scan geometry">
                 <input type="checkbox" id="show-unassigned" checked />
-                <span>Edges</span>
+                <span>Base Scan</span>
               </label>
             </div>
 
@@ -497,6 +508,6 @@
       <div id="results-container" style="display: none;"></div>
     </div>
 
-    <script src="app.js?v=20261015f"></script>
+    <script src="app.js?v=20261206c"></script>
   </body>
 </html>
